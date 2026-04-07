@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "Map"
+ADD COLUMN "layerAliases" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

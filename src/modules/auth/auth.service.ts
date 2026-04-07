@@ -20,7 +20,7 @@ export class AuthService {
     const existingUser = await this.usersService.findByEmail(dto.email);
 
     if (existingUser) {
-      throw new BadRequestException('Email already registered');
+      throw new BadRequestException('El correo ya existe');
     }
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
@@ -32,7 +32,7 @@ export class AuthService {
     });
 
     return {
-      message: 'User created successfully',
+      message: 'Usuario creado correctamente',
       user: {
         id: user.id,
         email: user.email,
@@ -46,13 +46,13 @@ export class AuthService {
     const user = await this.usersService.findByEmail(dto.email);
 
     if (!user) {
-      throw new UnauthorizedException('Invalid credentials');
+      throw new UnauthorizedException('Las credenciales no son correctas');
     }
 
     const isPasswordValid = await bcrypt.compare(dto.password, user.password);
 
     if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid credentials');
+      throw new UnauthorizedException('Las credenciales no son correctas');
     }
 
     const payload = {
@@ -62,6 +62,7 @@ export class AuthService {
     };
 
     return {
+      message: 'Inicio de sesion exitoso',
       accessToken: await this.jwtService.signAsync(payload),
       user: {
         id: user.id,

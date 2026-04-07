@@ -16,6 +16,16 @@ model User {
   updatedAt DateTime @updatedAt
 }
 
+model Map {
+  id        Int      @id @default(autoincrement())
+  name      String
+  layers    String[]
+  layerAliases String[]
+  style     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
 enum Role {
   ADMIN
   USER

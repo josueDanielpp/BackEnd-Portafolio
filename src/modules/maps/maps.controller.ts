@@ -8,6 +8,7 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import { Public } from '../auth/decorators/public.decorator';
 import { CreateMapDto } from './dto/create-map.dto';
 import { MapsService } from './maps.service';
 
@@ -30,6 +31,7 @@ export class MapsController {
     return this.mapsService.findOne(id);
   }
 
+  @Public()
   @Get(':id/sld')
   async findSld(
     @Param('id', ParseIntPipe) id: number,

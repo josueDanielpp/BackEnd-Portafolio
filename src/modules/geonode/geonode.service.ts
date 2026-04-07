@@ -10,6 +10,7 @@ import { PoolClient } from 'pg';
 import { ImportExcelDto } from './dto/import-excel.dto';
 import { Pool } from 'pg';
 import { IdentifyDto } from './dto/identify.dto';
+import { SpatialFilterDto } from './dto/spatial-filter.dto';
 import { GEONODE_POOL } from './geonode.constants';
 
 @Injectable()
@@ -34,6 +35,62 @@ export class GeonodeService implements OnModuleDestroy {
 
   private quoteIdentifier(value: string) {
     return `"${value.replace(/"/g, '""')}"`;
+  }
+
+  private getGeometryExpression(
+    inputSrid: number,
+    targetSrid: number | null,
+    wktParamIndex = 1,
+    sridParamIndex = 2,
+  ) {
+    if (targetSrid && inputSrid > 0 && inputSrid !== targetSrid) {
+      return `ST_Transform(ST_SetSRID(ST_GeomFromText($${wktParamIndex}), $${sridParamIndex}), ${targetSrid})`;
+    }
+
+    return `ST_SetSRID(ST_GeomFromText($${wktParamIndex}), $${sridParamIndex})`;
+  }
+
+  private async getGeometryInfo(schema: string, table: string) {
+    const geometryInfoResult = await this.pool.query<{
+      column_name: string;
+      srid: number | null;
+    }>(
+      `
+        SELECT f_geometry_column AS column_name, srid
+        FROM public.geometry_columns
+        WHERE f_table_schema = $1 AND f_table_name = $2
+        LIMIT 1
+      `,
+      [schema, table],
+    );
+
+    const geometryInfo = geometryInfoResult.rows[0];
+
+    if (!geometryInfo?.column_name) {
+      throw new NotFoundException(
+        `No se encontro una columna geometrica para la tabla ${table}`,
+      );
+    }
+
+    return geometryInfo;
+  }
+
+  private async getSpatialFilterContext(
+    schema: string,
+    table: string,
+    inputSrid: number,
+  ) {
+    const geometryInfo = await this.getGeometryInfo(schema, table);
+
+    return {
+      geometryColumn: geometryInfo.column_name,
+      targetSrid:
+        geometryInfo.srid && geometryInfo.srid > 0 ? geometryInfo.srid : null,
+      geometryExpression: this.getGeometryExpression(
+        inputSrid,
+        geometryInfo.srid && geometryInfo.srid > 0 ? geometryInfo.srid : null,
+      ),
+    };
   }
 
   private sanitizeColumnName(value: string, index: number) {
@@ -249,6 +306,63 @@ export class GeonodeService implements OnModuleDestroy {
     };
   }
 
+  async countEstablishmentsByMunicipalityFiltered(dto: SpatialFilterDto) {
+    const schema = this.normalizeIdentifier(dto.schema ?? 'public', 'schema');
+
+    if (!dto.wkt) {
+      return this.countEstablishmentsByMunicipality(schema);
+    }
+
+    const inputSrid = dto.inputSrid ?? 4326;
+    const municipalityTable = 'municipal_procesado';
+    const establishmentsTable = 'denue_inegi_01_procesado';
+    const safeQualifiedMunicipalityTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(municipalityTable)}`;
+    const safeQualifiedEstablishmentsTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(establishmentsTable)}`;
+    const municipalityFilter = await this.getSpatialFilterContext(
+      schema,
+      municipalityTable,
+      inputSrid,
+    );
+    const establishmentFilter = await this.getSpatialFilterContext(
+      schema,
+      establishmentsTable,
+      inputSrid,
+    );
+    const safeMunicipalityGeometryColumn = this.quoteIdentifier(
+      municipalityFilter.geometryColumn,
+    );
+    const safeEstablishmentGeometryColumn = this.quoteIdentifier(
+      establishmentFilter.geometryColumn,
+    );
+
+    const result = await this.pool.query<{
+      nombre: string;
+      total_establecimientos: number;
+    }>(
+      `
+        SELECT
+          m.nombre,
+          COUNT(d.*)::INTEGER AS total_establecimientos
+        FROM ${safeQualifiedMunicipalityTable} m
+        LEFT JOIN ${safeQualifiedEstablishmentsTable} d
+          ON ST_Within(d.${safeEstablishmentGeometryColumn}, m.${safeMunicipalityGeometryColumn})
+          AND ST_Intersects(d.${safeEstablishmentGeometryColumn}, ${establishmentFilter.geometryExpression})
+        WHERE ST_Intersects(m.${safeMunicipalityGeometryColumn}, ${municipalityFilter.geometryExpression})
+        GROUP BY m.nombre
+        ORDER BY total_establecimientos DESC, m.nombre ASC
+      `,
+      [dto.wkt, inputSrid],
+    );
+
+    return {
+      schema,
+      table: municipalityTable,
+      relatedTable: establishmentsTable,
+      inputSrid,
+      data: result.rows,
+    };
+  }
+
   async countEstablishmentsByScian(schema = 'public') {
     const safeSchema = this.normalizeIdentifier(schema, 'schema');
     const safeQualifiedEstablishmentsTable = `${this.quoteIdentifier(safeSchema)}.${this.quoteIdentifier('denue_inegi_01_procesado')}`;
@@ -267,6 +381,7 @@ export class GeonodeService implements OnModuleDestroy {
           ON d.codigo_act = s.clave
         GROUP BY s.nombre
         ORDER BY cantidad DESC, s.nombre ASC
+        LIMIT 12
       `,
     );
 
@@ -274,6 +389,55 @@ export class GeonodeService implements OnModuleDestroy {
       schema: safeSchema,
       table: 'denue_inegi_01_procesado',
       relatedTable: 'scian_catalogo',
+      data: result.rows,
+    };
+  }
+
+  async countEstablishmentsByScianFiltered(dto: SpatialFilterDto) {
+    const schema = this.normalizeIdentifier(dto.schema ?? 'public', 'schema');
+
+    if (!dto.wkt) {
+      return this.countEstablishmentsByScian(schema);
+    }
+
+    const inputSrid = dto.inputSrid ?? 4326;
+    const establishmentsTable = 'denue_inegi_01_procesado';
+    const scianTable = 'scian_catalogo';
+    const safeQualifiedEstablishmentsTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(establishmentsTable)}`;
+    const safeQualifiedScianTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(scianTable)}`;
+    const establishmentFilter = await this.getSpatialFilterContext(
+      schema,
+      establishmentsTable,
+      inputSrid,
+    );
+    const safeEstablishmentGeometryColumn = this.quoteIdentifier(
+      establishmentFilter.geometryColumn,
+    );
+
+    const result = await this.pool.query<{
+      nombre: string;
+      cantidad: number;
+    }>(
+      `
+        SELECT
+          s.nombre,
+          COUNT(*)::INTEGER AS cantidad
+        FROM ${safeQualifiedEstablishmentsTable} d
+        JOIN ${safeQualifiedScianTable} s
+          ON d.codigo_act = s.clave
+        WHERE ST_Intersects(d.${safeEstablishmentGeometryColumn}, ${establishmentFilter.geometryExpression})
+        GROUP BY s.nombre
+        ORDER BY cantidad DESC, s.nombre ASC
+        LIMIT 12
+      `,
+      [dto.wkt, inputSrid],
+    );
+
+    return {
+      schema,
+      table: establishmentsTable,
+      relatedTable: scianTable,
+      inputSrid,
       data: result.rows,
     };
   }
@@ -308,6 +472,275 @@ export class GeonodeService implements OnModuleDestroy {
       table: 'eje_vial_procesado',
       relatedTable: 'denue_inegi_01_procesado',
       data: result.rows,
+    };
+  }
+
+  async countEstablishmentsByStreetFiltered(dto: SpatialFilterDto) {
+    const schema = this.normalizeIdentifier(dto.schema ?? 'public', 'schema');
+
+    if (!dto.wkt) {
+      return this.countEstablishmentsByStreet(schema);
+    }
+
+    const inputSrid = dto.inputSrid ?? 4326;
+    const streetTable = 'eje_vial_procesado';
+    const establishmentsTable = 'denue_inegi_01_procesado';
+    const safeQualifiedStreetTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(streetTable)}`;
+    const safeQualifiedEstablishmentsTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(establishmentsTable)}`;
+    const streetFilter = await this.getSpatialFilterContext(
+      schema,
+      streetTable,
+      inputSrid,
+    );
+    const establishmentFilter = await this.getSpatialFilterContext(
+      schema,
+      establishmentsTable,
+      inputSrid,
+    );
+    const safeStreetGeometryColumn = this.quoteIdentifier(streetFilter.geometryColumn);
+    const safeEstablishmentGeometryColumn = this.quoteIdentifier(
+      establishmentFilter.geometryColumn,
+    );
+
+    const result = await this.pool.query<{
+      nomvial: string;
+      cantidad: number;
+    }>(
+      `
+        SELECT
+          e.nomvial,
+          COUNT(d.*)::INTEGER AS cantidad
+        FROM (
+          SELECT DISTINCT nomvial
+          FROM ${safeQualifiedStreetTable}
+          WHERE ST_Intersects(${safeStreetGeometryColumn}, ${streetFilter.geometryExpression})
+        ) e
+        LEFT JOIN ${safeQualifiedEstablishmentsTable} d
+          ON UPPER(TRIM(e.nomvial)) = UPPER(TRIM(d.nom_vial))
+          AND ST_Intersects(d.${safeEstablishmentGeometryColumn}, ${establishmentFilter.geometryExpression})
+        GROUP BY e.nomvial
+        HAVING COUNT(d.*) > 0
+        ORDER BY cantidad DESC, e.nomvial ASC
+      `,
+      [dto.wkt, inputSrid],
+    );
+
+    return {
+      schema,
+      table: streetTable,
+      relatedTable: establishmentsTable,
+      inputSrid,
+      data: result.rows,
+    };
+  }
+
+  async getKpis(schema = 'public') {
+    const safeSchema = this.normalizeIdentifier(schema, 'schema');
+    const safeQualifiedMunicipalityTable = `${this.quoteIdentifier(safeSchema)}.${this.quoteIdentifier('municipal_procesado')}`;
+    const safeQualifiedEstablishmentsTable = `${this.quoteIdentifier(safeSchema)}.${this.quoteIdentifier('denue_inegi_01_procesado')}`;
+    const safeQualifiedScianTable = `${this.quoteIdentifier(safeSchema)}.${this.quoteIdentifier('scian_catalogo')}`;
+
+    const [
+      establishmentsResult,
+      municipalitiesResult,
+      dominantSectorResult,
+    ] = await Promise.all([
+      this.pool.query<{ total: number }>(
+        `
+          SELECT COUNT(*)::INTEGER AS total
+          FROM ${safeQualifiedEstablishmentsTable}
+        `,
+      ),
+      this.pool.query<{
+        total_municipalities: number;
+        active_municipalities: number;
+      }>(
+        `
+          SELECT
+            COUNT(DISTINCT m.nombre)::INTEGER AS total_municipalities,
+            COUNT(
+              DISTINCT CASE
+                WHEN EXISTS (
+                  SELECT 1
+                  FROM ${safeQualifiedEstablishmentsTable} d
+                  WHERE ST_Within(d.geom, m.geom)
+                ) THEN m.nombre
+              END
+            )::INTEGER AS active_municipalities
+          FROM ${safeQualifiedMunicipalityTable} m
+        `,
+      ),
+      this.pool.query<{
+        nombre: string;
+        cantidad: number;
+      }>(
+        `
+          SELECT
+            s.nombre,
+            COUNT(*)::INTEGER AS cantidad
+          FROM ${safeQualifiedEstablishmentsTable} d
+          JOIN ${safeQualifiedScianTable} s
+            ON d.codigo_act = s.clave
+          GROUP BY s.nombre
+          ORDER BY cantidad DESC, s.nombre ASC
+          LIMIT 1
+        `,
+      ),
+    ]);
+
+    const totalEstablishments = establishmentsResult.rows[0]?.total ?? 0;
+    const totalMunicipalities = municipalitiesResult.rows[0]?.total_municipalities ?? 0;
+    const activeMunicipalities = municipalitiesResult.rows[0]?.active_municipalities ?? 0;
+    const dominantSector = dominantSectorResult.rows[0] ?? null;
+
+    const municipalityCoveragePercentage =
+      totalMunicipalities > 0
+        ? Number(((activeMunicipalities / totalMunicipalities) * 100).toFixed(2))
+        : 0;
+
+    const dominantSectorSharePercentage =
+      dominantSector && totalEstablishments > 0
+        ? Number(((dominantSector.cantidad / totalEstablishments) * 100).toFixed(2))
+        : 0;
+
+    return {
+      schema: safeSchema,
+      unitsVisible: {
+        label: 'Unidades visibles',
+        value: totalEstablishments,
+      },
+      municipalitiesWithActivity: {
+        label: 'Municipios con actividad',
+        value: activeMunicipalities,
+        total: totalMunicipalities,
+        coveragePercentage: municipalityCoveragePercentage,
+      },
+      dominantSector: {
+        label: 'Sector dominante',
+        value: dominantSector?.nombre ?? null,
+        establishments: dominantSector?.cantidad ?? 0,
+        sharePercentage: dominantSectorSharePercentage,
+      },
+    };
+  }
+
+  async getKpisFiltered(dto: SpatialFilterDto) {
+    const schema = this.normalizeIdentifier(dto.schema ?? 'public', 'schema');
+
+    if (!dto.wkt) {
+      return this.getKpis(schema);
+    }
+
+    const inputSrid = dto.inputSrid ?? 4326;
+    const municipalityTable = 'municipal_procesado';
+    const establishmentsTable = 'denue_inegi_01_procesado';
+    const scianTable = 'scian_catalogo';
+    const safeQualifiedMunicipalityTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(municipalityTable)}`;
+    const safeQualifiedEstablishmentsTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(establishmentsTable)}`;
+    const safeQualifiedScianTable = `${this.quoteIdentifier(schema)}.${this.quoteIdentifier(scianTable)}`;
+    const municipalityFilter = await this.getSpatialFilterContext(
+      schema,
+      municipalityTable,
+      inputSrid,
+    );
+    const establishmentFilter = await this.getSpatialFilterContext(
+      schema,
+      establishmentsTable,
+      inputSrid,
+    );
+    const safeMunicipalityGeometryColumn = this.quoteIdentifier(
+      municipalityFilter.geometryColumn,
+    );
+    const safeEstablishmentGeometryColumn = this.quoteIdentifier(
+      establishmentFilter.geometryColumn,
+    );
+
+    const [establishmentsResult, municipalitiesResult, dominantSectorResult] =
+      await Promise.all([
+        this.pool.query<{ total: number }>(
+          `
+            SELECT COUNT(*)::INTEGER AS total
+            FROM ${safeQualifiedEstablishmentsTable} d
+            WHERE ST_Intersects(d.${safeEstablishmentGeometryColumn}, ${establishmentFilter.geometryExpression})
+          `,
+          [dto.wkt, inputSrid],
+        ),
+        this.pool.query<{
+          total_municipalities: number;
+          active_municipalities: number;
+        }>(
+          `
+            SELECT
+              COUNT(DISTINCT m.nombre)::INTEGER AS total_municipalities,
+              COUNT(
+                DISTINCT CASE
+                  WHEN EXISTS (
+                    SELECT 1
+                    FROM ${safeQualifiedEstablishmentsTable} d
+                    WHERE ST_Within(d.${safeEstablishmentGeometryColumn}, m.${safeMunicipalityGeometryColumn})
+                    AND ST_Intersects(d.${safeEstablishmentGeometryColumn}, ${establishmentFilter.geometryExpression})
+                  ) THEN m.nombre
+                END
+              )::INTEGER AS active_municipalities
+            FROM ${safeQualifiedMunicipalityTable} m
+            WHERE ST_Intersects(m.${safeMunicipalityGeometryColumn}, ${municipalityFilter.geometryExpression})
+          `,
+          [dto.wkt, inputSrid],
+        ),
+        this.pool.query<{
+          nombre: string;
+          cantidad: number;
+        }>(
+          `
+            SELECT
+              s.nombre,
+              COUNT(*)::INTEGER AS cantidad
+            FROM ${safeQualifiedEstablishmentsTable} d
+            JOIN ${safeQualifiedScianTable} s
+              ON d.codigo_act = s.clave
+            WHERE ST_Intersects(d.${safeEstablishmentGeometryColumn}, ${establishmentFilter.geometryExpression})
+            GROUP BY s.nombre
+            ORDER BY cantidad DESC, s.nombre ASC
+            LIMIT 1
+          `,
+          [dto.wkt, inputSrid],
+        ),
+      ]);
+
+    const totalEstablishments = establishmentsResult.rows[0]?.total ?? 0;
+    const totalMunicipalities = municipalitiesResult.rows[0]?.total_municipalities ?? 0;
+    const activeMunicipalities = municipalitiesResult.rows[0]?.active_municipalities ?? 0;
+    const dominantSector = dominantSectorResult.rows[0] ?? null;
+
+    const municipalityCoveragePercentage =
+      totalMunicipalities > 0
+        ? Number(((activeMunicipalities / totalMunicipalities) * 100).toFixed(2))
+        : 0;
+
+    const dominantSectorSharePercentage =
+      dominantSector && totalEstablishments > 0
+        ? Number(((dominantSector.cantidad / totalEstablishments) * 100).toFixed(2))
+        : 0;
+
+    return {
+      schema,
+      inputSrid,
+      unitsVisible: {
+        label: 'Unidades visibles',
+        value: totalEstablishments,
+      },
+      municipalitiesWithActivity: {
+        label: 'Municipios con actividad',
+        value: activeMunicipalities,
+        total: totalMunicipalities,
+        coveragePercentage: municipalityCoveragePercentage,
+      },
+      dominantSector: {
+        label: 'Sector dominante',
+        value: dominantSector?.nombre ?? null,
+        establishments: dominantSector?.cantidad ?? 0,
+        sharePercentage: dominantSectorSharePercentage,
+      },
     };
   }
 
@@ -449,37 +882,14 @@ export class GeonodeService implements OnModuleDestroy {
       throw new NotFoundException('La tabla de la capa no existe');
     }
 
-    const geometryInfoResult = await this.pool.query<{
-      column_name: string;
-      srid: number | null;
-    }>(
-      `
-        SELECT f_geometry_column AS column_name, srid
-        FROM public.geometry_columns
-        WHERE f_table_schema = $1 AND f_table_name = $2
-        LIMIT 1
-      `,
-      [schema, table],
-    );
-
-    const geometryInfo = geometryInfoResult.rows[0];
-
-    if (!geometryInfo?.column_name) {
-      throw new NotFoundException(
-        'No se encontro una columna geometrica para la capa',
-      );
-    }
+    const geometryInfo = await this.getGeometryInfo(schema, table);
 
     const safeSchema = this.quoteIdentifier(schema);
     const safeTable = this.quoteIdentifier(table);
     const safeGeometryColumn = this.quoteIdentifier(geometryInfo.column_name);
     const targetSrid =
       geometryInfo.srid && geometryInfo.srid > 0 ? geometryInfo.srid : null;
-
-    const geometryExpression =
-      targetSrid && inputSrid > 0 && inputSrid !== targetSrid
-        ? `ST_Transform(ST_SetSRID(ST_GeomFromText($1), $2), ${targetSrid})`
-        : `ST_SetSRID(ST_GeomFromText($1), $2)`;
+    const geometryExpression = this.getGeometryExpression(inputSrid, targetSrid);
 
     const result = await this.pool.query(
       `

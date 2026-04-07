@@ -1,0 +1,18 @@
+import { IsInt, IsOptional, IsString, Min, MinLength } from 'class-validator';
+
+export class SpatialFilterDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  wkt?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  schema?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  inputSrid?: number;
+}

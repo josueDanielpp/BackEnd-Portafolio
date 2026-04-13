@@ -5,8 +5,8 @@ const DEFAULT_ACCESS_TOKEN_EXPIRES_IN: StringValue = '15m';
 const DEFAULT_REFRESH_TOKEN_EXPIRES_IN: StringValue = '7d';
 const DEFAULT_REFRESH_COOKIE_NAME = 'refresh_token';
 
-function getRequiredEnv(name: string) {
-  const value = process.env[name];
+function getRequiredEnv(name: string, fallbackName?: string) {
+  const value = process.env[name] ?? (fallbackName ? process.env[fallbackName] : undefined);
 
   if (!value) {
     throw new Error(`${name} is not defined`);
@@ -42,11 +42,11 @@ function parseDurationToMilliseconds(value: string) {
 }
 
 export function getAccessTokenSecret() {
-  return getRequiredEnv('JWT_ACCESS_SECRET');
+  return getRequiredEnv('JWT_ACCESS_SECRET', 'JWT_SECRET');
 }
 
 export function getRefreshTokenSecret() {
-  return getRequiredEnv('JWT_REFRESH_SECRET');
+  return getRequiredEnv('JWT_REFRESH_SECRET', 'JWT_SECRET');
 }
 
 export function getAccessTokenExpiresIn() {

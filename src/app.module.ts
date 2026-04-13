@@ -7,10 +7,15 @@ import { MapsModule } from './modules/maps/maps.module';
 import { UsersModule } from './modules/users/users.module';
 import { PrismaModule } from './prisma/prisma.module';
 
+const nodeEnv = process.env.NODE_ENV ?? 'development';
+const envFilePath =
+  nodeEnv === 'production' ? ['.env.production'] : [`.env.${nodeEnv}`, '.env'];
+
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
+      envFilePath,
     }),
     PrismaModule,
     AuthModule,

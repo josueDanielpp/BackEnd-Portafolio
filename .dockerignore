@@ -1,0 +1,12 @@
+.git
+.gitignore
+node_modules
+dist
+coverage
+generated
+*.log
+.env*
+!.env.example
+!.env.*.example
+.temp
+.tmp
